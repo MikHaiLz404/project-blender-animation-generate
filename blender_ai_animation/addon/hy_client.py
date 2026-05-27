@@ -136,3 +136,12 @@ class HYClient:
             raise ServerNotRunningError(
                 f"Cannot connect to server at {self.server_url}"
             ) from e
+
+    def get_generation_status(self) -> dict:
+        """Poll for current generation progress."""
+        try:
+            resp = requests.get(f"{self.server_url}/generation_status", timeout=5)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            return {"status": "unknown", "progress": 0}

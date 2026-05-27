@@ -7,27 +7,9 @@ Uses PySide2 (Blender 3.x) or PySide6 (Blender 4.x).
 
 import bpy
 import os
+import time
 import threading
-
-
-def check_blender_version():
-    """Check if Blender version is supported."""
-    major = bpy.app.version[0]
-    minor = bpy.app.version[1]
-    if major < 3:
-        raise Exception(
-            f"Blender {major}.{minor} is not supported. "
-            "Please use Blender 3.0 or higher."
-        )
-    if major >= 5:
-        print(
-            "[AI Animation] Blender 5.x detected — "
-            "ensure PySide6 is installed in Blender's Python environment."
-        )
-
-
-check_blender_version()
-
+import json
 
 from .hy_client import (
     HYClient,
@@ -51,6 +33,31 @@ class AnimationSlot:
         self.duration = duration
         self.status = "ready"
 
+    def to_dict(self) -> dict:
+        return {
+            "prompt": self.prompt,
+            "fbx_path": self.fbx_path,
+            "duration": self.duration,
+            "status": self.status,
+        }
+
+    @staticmethod
+    def from_dict(d: dict) -> "AnimationSlot":
+        slot = AnimationSlot(d["prompt"], d["fbx_path"], d["duration"])
+        slot.status = d.get("status", "ready")
+        return slot
+
+
+def get_slots(context) -> list:
+    try:
+        return [AnimationSlot.from_dict(s) for s in json.loads(context.scene.ai_animation_props.saved_slots)]
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def save_slots(context, slots: list):
+    context.scene.ai_animation_props.saved_slots = json.dumps([s.to_dict() for s in slots])
+
 
 _slots = []
 
@@ -65,6 +72,9 @@ class AIAnimationGeneratorPanel(bpy.types.Panel):
     bl_category = "AI Animation"
 
     def draw(self, context):
+        global _slots
+        _slots = get_slots(context)
+
         layout = self.layout
         scene = context.scene
         props = scene.ai_animation_props
@@ -147,16 +157,20 @@ class AIGenerateOperator(bpy.types.Operator):
 
         props.status_message = "Generating..."
         props.status_icon = "TIME"
+        props.generation_start_time = time.time()
 
         def generate_async():
             try:
                 client = HYClient(server_url=get_server_url())
                 fbx_path = client.generate(prompt, duration)
                 slot = AnimationSlot(prompt=prompt, fbx_path=fbx_path, duration=duration)
-                _slots.append(slot)
+                slots = get_slots(bpy.context)
+                slots.append(slot)
+                save_slots(bpy.context, slots)
 
                 def on_complete():
-                    props.status_message = "Done! Click Apply."
+                    elapsed = time.time() - props.generation_start_time
+                    props.status_message = f"Done! ({elapsed:.1f}s) Click Apply."
                     props.status_icon = "CHECKMARK"
                     for area in context.screen.areas:
                         if area.type == "VIEW_3D":
@@ -186,11 +200,12 @@ class AIApplySlotOperator(bpy.types.Operator):
     slot_index: bpy.props.IntProperty()
 
     def execute(self, context):
-        if self.slot_index < 0 or self.slot_index >= len(_slots):
+        slots = get_slots(context)
+        if self.slot_index < 0 or self.slot_index >= len(slots):
             self.report({"ERROR"}, "Invalid animation slot")
             return {"CANCELLED"}
 
-        slot = _slots[self.slot_index]
+        slot = slots[self.slot_index]
         selected = context.selected_objects
 
         if not selected:
@@ -202,6 +217,7 @@ class AIApplySlotOperator(bpy.types.Operator):
         try:
             stats = retarget_fbx_to_rig(slot.fbx_path, target_obj.name)
             slot.status = "applied"
+            save_slots(context, slots)
             self.report({"INFO"}, f"Applied! {stats['bones_retargeted']} bones, {stats['frames']} frames")
         except RetargetError as e:
             self.report({"ERROR"}, f"Retarget failed: {str(e)}")
@@ -217,8 +233,10 @@ class AIDeleteSlotOperator(bpy.types.Operator):
     slot_index: bpy.props.IntProperty()
 
     def execute(self, context):
-        if 0 <= self.slot_index < len(_slots):
-            _slots.pop(self.slot_index)
+        slots = get_slots(context)
+        if 0 <= self.slot_index < len(slots):
+            slots.pop(self.slot_index)
+            save_slots(context, slots)
         return {"FINISHED"}
 
 
@@ -248,6 +266,12 @@ class AIAnimationProperties(bpy.types.PropertyGroup):
     )
     status_message: bpy.props.StringProperty(name="Status", default="Ready")
     status_icon: bpy.props.StringProperty(name="Status Icon", default="INFO")
+    saved_slots: bpy.props.StringProperty(
+        name="Saved Animation Slots",
+        description="JSON-saved animation slots for persistence",
+        default="[]",
+    )
+    generation_start_time: bpy.props.FloatProperty(name="Generation Start Time", default=0.0)
 
 
 classes = [
