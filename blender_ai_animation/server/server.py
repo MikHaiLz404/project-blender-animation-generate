@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
 
@@ -25,6 +26,14 @@ from model_downloader import check_models_exist, get_model_paths, download_model
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".model_config")
 
 app = FastAPI(title="HY-Motion Inference Server")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 _inference = None
 _model_base_path = None

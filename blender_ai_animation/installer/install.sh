@@ -10,6 +10,11 @@ echo "[1/4] Creating virtual environment..."
 $PYTHON_CMD -m venv venv
 source venv/bin/activate
 
+if [ -z "$HF_TOKEN" ]; then
+    read -p "HuggingFace token (get from huggingface.co/settings/tokens): " HF_TOKEN
+fi
+export HF_TOKEN
+
 echo "[2/4] Installing Python dependencies..."
 pip install --upgrade pip
 pip install -r server/requirements.txt
@@ -23,7 +28,7 @@ if [ -z "$MODEL_FOLDER" ]; then
 fi
 
 mkdir -p "$MODEL_FOLDER"
-python server/model_downloader.py --folder "$MODEL_FOLDER"
+HF_TOKEN="$HF_TOKEN" python server/model_downloader.py --folder "$MODEL_FOLDER"
 
 echo "HY_MODEL_PATH=$MODEL_FOLDER" > server/.env
 
