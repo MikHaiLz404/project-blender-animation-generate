@@ -9,6 +9,26 @@ import bpy
 import os
 import threading
 
+
+def check_blender_version():
+    """Check if Blender version is supported."""
+    major = bpy.app.version[0]
+    minor = bpy.app.version[1]
+    if major < 3:
+        raise Exception(
+            f"Blender {major}.{minor} is not supported. "
+            "Please use Blender 3.0 or higher."
+        )
+    if major >= 5:
+        print(
+            "[AI Animation] Blender 5.x detected — "
+            "ensure PySide6 is installed in Blender's Python environment."
+        )
+
+
+check_blender_version()
+
+
 from .hy_client import (
     HYClient,
     ServerNotRunningError,

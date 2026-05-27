@@ -10,14 +10,14 @@ Version: 0.1.0
 
 bl_info = {
     "name": "AI Animation Generator",
-    "author": "[Your Name]",
+    "author": "MikHaiLz404",
     "version": (0, 1, 0),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > AI Animation",
     "description": "Generate skeletal animation from text prompts using HY-Motion AI",
     "category": "Animation",
-    "doc_url": "",
-    "tracker_url": "",
+    "doc_url": "https://github.com/MikHaiLz404/project-blender-animation-generate",
+    "tracker_url": "https://github.com/MikHaiLz404/project-blender-animation-generate/issues",
 }
 
 import bpy
