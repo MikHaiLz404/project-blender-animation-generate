@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+env/
+.env
+models/
+models/*
+*.gguf
+*.safetensors
+.DS_Store
+/tmp/
+/tmp/hy_output/
