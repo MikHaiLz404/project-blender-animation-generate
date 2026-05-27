@@ -11,9 +11,7 @@ Steps:
   6. Done — Mixamo rig has keyframes
 """
 
-import bpy
 import os
-import math
 import re
 from typing import Optional, List, Tuple
 
@@ -36,6 +34,7 @@ class RetargetPipeline:
         self.temp_object = None
 
     def run(self) -> dict:
+        import bpy  # noqa: F401 — available via sys.modules after first import
         temp_obj = self._import_fbx()
         self.temp_object = temp_obj
         target_obj = self._get_target_armature()
