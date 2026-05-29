@@ -3,183 +3,256 @@ run_inference.py
 
 Loads HY-Motion1.0-Lite model and Qwen3-8B text encoder.
 Provides a generate() function that takes a prompt + duration
-and returns a path to a generated FBX file.
+and returns a path to a generated NPZ motion file.
+
+Architecture:
+  - Uses T2MRuntime from the cloned hymotion package
+  - Motion generation via MotionFlowMatching (flow matching + DiT)
+  - Text encoding via Qwen3-8B
+  - Output: SMPL-H motion at 30fps as NPZ (rot6d + transl)
+  - Fallback: procedural sine-wave motion when model is unavailable
 """
 
 import os
-import torch
-from pathlib import Path
+import sys
+import time
 import tempfile
+from pathlib import Path
+from typing import Optional
+import threading
+
 import numpy as np
+
+_SERVER_DIR = Path(__file__).parent.resolve()
+_PROJECT_ROOT = _SERVER_DIR.parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
 
 class HYMotionInference:
     def __init__(self, hy_motion_path: str, qwen_path: str, device: str = None):
         self.hy_motion_path = hy_motion_path
         self.qwen_path = qwen_path
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self._model = None
-        self._text_encoder = None
-        self._tokenizer = None
+        self.device = device or ("cuda" if _has_cuda() else "cpu")
+        self._runtime = None
+        self._hymotion_available = False
+        self._fbx_available = False
+        self._hymotion_repo_path: Optional[str] = None
 
     def load(self):
         """Load model and text encoder. Call once on startup."""
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        self._setup_hymotion_repo()
+        self._load_runtime()
 
-        # Load Qwen for text encoding
-        self._tokenizer = AutoTokenizer.from_pretrained(
-            self.qwen_path,
-            trust_remote_code=True,
-        )
-        self._text_encoder = AutoModelForCausalLM.from_pretrained(
-            self.qwen_path,
-            torch_dtype=torch.float16 if self.device == "cuda" else torch.float32,
-            device_map=self.device,
-            trust_remote_code=True,
-        )
+    def _setup_hymotion_repo(self):
+        """Verify or install the hymotion package from the local HY-Motion-1.0 repo."""
+        server_dir = Path(__file__).parent.resolve()
+        Hymotion_DIR = server_dir / "HY-Motion-1.0"
+        hymotion_pkg_dir = Hymotion_DIR / "hymotion"
 
-        # Load HY-Motion model
-        # NOTE: Actual model loading depends on the downloaded model structure.
-        # This is a placeholder that follows the expected architecture.
-        self._model = self._load_hy_motion_model()
+        if not Hymotion_DIR.exists():
+            print(f"[HYMotion] HY-Motion-1.0 repo not found at {Hymotion_DIR}")
+            print("[HYMotion] Please clone it manually:")
+            print(f"  cd {server_dir}")
+            print("  git clone https://github.com/Tencent-Hunyuan/HY-Motion-1.0.git")
+            self._hymotion_available = False
+            return
 
-    def _load_hy_motion_model(self):
-        """Load HY-Motion model from local path."""
-        model_file = Path(self.hy_motion_path)
+        if not hymotion_pkg_dir.exists():
+            print(f"[HYMotion] 'hymotion' directory not found in {Hymotion_DIR}")
+            self._hymotion_available = False
+            return
 
-        # Check for model files in expected locations
-        if (model_file / "model.safetensors").exists():
-            from safetensors.torch import load_file
-            state_dict = load_file(str(model_file / "model.safetensors"))
-        elif (model_file / "pytorch_model.bin").exists():
-            state_dict = torch.load(model_file / "pytorch_model.bin", map_location=self.device)
-        else:
-            # Model not found — return None and handle gracefully in generate()
-            return None
+        for d in ["hymotion", "hymotion/network", "hymotion/pipeline", "hymotion/utils"]:
+            init_file = Hymotion_DIR / d / "__init__.py"
+            if not init_file.exists():
+                init_file.touch()
 
-        return state_dict
+        sys.path.insert(0, str(Hymotion_DIR))
+        self._hymotion_repo_path = str(Hymotion_DIR)
+        self._hymotion_available = True
+        print(f"[HYMotion] hymotion package ready at {Hymotion_DIR}")
+
+    def _load_runtime(self):
+        """Initialize T2MRuntime with model and text encoder."""
+        if not self._hymotion_available:
+            print("[HYMotion] hymotion package not available — using fallback motion generation")
+            self._runtime = None
+            return
+
+        try:
+            from hymotion.utils.t2m_runtime import T2MRuntime
+
+            hy_path = Path(self.hy_motion_path).resolve()
+            hy_cfg = hy_path / "config.yml"
+            hy_ckpt = hy_path / "latest.ckpt"
+
+            if not hy_cfg.exists() and not hy_ckpt.exists():
+                nested_cfg = hy_path / "HY-Motion-1.0-Lite" / "config.yml"
+                nested_ckpt = hy_path / "HY-Motion-1.0-Lite" / "latest.ckpt"
+                if nested_cfg.exists() and nested_ckpt.exists():
+                    hy_cfg = nested_cfg
+                    hy_ckpt = nested_ckpt
+                    print(f"[HYMotion] Found model at nested path: {hy_cfg.parent}")
+                else:
+                    raise FileNotFoundError(
+                        f"Model config not found at {hy_cfg} or {nested_cfg}. "
+                        f"Ensure HY-Motion-1.0-Lite is downloaded."
+                    )
+
+            qwen_path = Path(self.qwen_path)
+            if not qwen_path.exists():
+                print(f"[HYMotion] Qwen model not at {qwen_path} — T2MRuntime will fetch from HuggingFace (USE_HF_MODELS=1)")
+            else:
+                print(f"[HYMotion] Qwen model found at {qwen_path}")
+
+            force_cpu = (self.device == "cpu")
+
+            Hymotion_DIR = Path(__file__).parent.resolve() / "HY-Motion-1.0"
+            hy_cfg_abs = hy_cfg.resolve()
+            hy_ckpt_abs = hy_ckpt.resolve()
+            original_cwd = os.getcwd()
+            os.chdir(Hymotion_DIR)
+            print(f"[HYMotion] Changed cwd to {Hymotion_DIR} for body model asset resolution")
+            try:
+                print(f"[HYMotion] Initializing T2MRuntime on {self.device}...")
+                self._runtime = T2MRuntime(
+                    config_path=str(hy_cfg_abs),
+                    ckpt_name=str(hy_ckpt_abs),
+                    force_cpu=force_cpu,
+                    disable_prompt_engineering=True,
+                )
+                self._runtime.load()
+            finally:
+                os.chdir(original_cwd)
+                print(f"[HYMotion] Restored cwd to {original_cwd}")
+
+            if hasattr(self._runtime, "fbx_available") and self._runtime.fbx_available:
+                self._fbx_available = True
+
+            print(f"[HYMotion] Model loaded successfully! FBX available: {self._fbx_available}")
+
+        except Exception as e:
+            print(f"[HYMotion] Failed to load runtime: {e}")
+            print("[HYMotion] Falling back to placeholder motion generation")
+            self._runtime = None
 
     def generate(self, prompt: str, duration_seconds: int = 3) -> str:
         """
         Generate animation from text prompt.
-        Returns path to generated FBX file.
+        Returns path to generated FBX or NPZ file.
         """
-        if self._model is None:
-            raise RuntimeError(
-                f"Model files not found at {self.hy_motion_path}. "
-                "Please ensure models are downloaded before starting server."
-            )
+        if self._runtime is not None:
+            return self._generate_from_model(prompt, duration_seconds)
+        else:
+            return self._generate_fallback(prompt, duration_seconds)
 
-        # Tokenize prompt
-        inputs = self._tokenizer(
-            prompt,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-        ).to(self.device)
+    def _generate_from_model(self, prompt: str, duration_seconds: int) -> str:
+        """Generate motion using the real HY-Motion model."""
+        seed = int(time.time() * 1000) % 9999
+        output_dir = self._get_output_dir()
+        os.makedirs(output_dir, exist_ok=True)
 
-        # Encode text
-        with torch.no_grad():
-            text_embeddings = self._text_encoder(
-                inputs["input_ids"],
-                attention_mask=inputs["attention_mask"],
-            ).last_hidden_state
+        html_content, fbx_files, model_output = self._runtime.generate_motion(
+            text=prompt,
+            seeds_csv=str(seed),
+            duration=float(duration_seconds),
+            cfg_scale=5.0,
+            output_format="fbx" if self._fbx_available else "dict",
+            output_dir=output_dir,
+            output_filename=f"anim_{int(time.time())}",
+        )
 
-        # Generate motion (diffusion process)
-        motion = self._run_diffusion(text_embeddings, duration_seconds)
+        if self._fbx_available and fbx_files:
+            fbx_path = [f for f in fbx_files if f.endswith(".fbx")][0]
+            return fbx_path
 
-        # Convert motion to FBX
-        fbx_path = self._motion_to_fbx(motion, prompt)
+        return self._save_npz_from_output(model_output, prompt, output_dir)
 
-        return fbx_path
+    def _save_npz_from_output(self, model_output: dict, prompt: str, output_dir: str) -> str:
+        """Save motion data as NPZ when FBX is unavailable."""
+        from blender_ai_animation.utils.smpl_helpers import save_motion_as_npz
 
-    def _run_diffusion(self, text_embeddings, duration_seconds: int):
+        rot6d = model_output.get("rot6d")
+        transl = model_output.get("transl")
+
+        if rot6d is None or transl is None:
+            raise RuntimeError("Model output missing rot6d or transl fields")
+
+        safe_prompt = "".join(c if c.isalnum() else "_" for c in prompt[:20])
+        timestamp = int(time.time())
+        filename = f"anim_{safe_prompt}_{timestamp}.npz"
+        npz_path = os.path.join(output_dir, filename)
+
+        save_motion_as_npz(rot6d, transl, npz_path, prompt=prompt)
+        return npz_path
+
+    def _generate_fallback(self, prompt: str, duration_seconds: int) -> str:
         """
-        Run the diffusion transformer to generate motion.
-        Returns motion data as numpy array [num_frames, num_joints, 3].
-        NOTE: This is a placeholder using random data. Real implementation
-        will use the actual HY-Motion diffusion model.
+        Fallback: generate a placeholder human-like motion using procedural data.
+        Used when the HY-Motion model is not available.
         """
-        num_frames = duration_seconds * 30  # 30 fps
-        num_joints = 24  # Standard humanoid skeleton
+        num_frames = duration_seconds * 30
+        num_joints = 22
 
-        # Placeholder: generate random motion data
-        # Real implementation: run actual diffusion inference with text_embeddings
-        motion = np.random.randn(num_frames, num_joints, 3).astype(np.float32)
+        t = np.linspace(0, 1, num_frames)
+        motion = np.zeros((num_frames, num_joints, 3), dtype=np.float32)
 
-        # Apply slight constraints to make it look vaguely human-like (placeholder)
-        # Scale values to reasonable Euler angle ranges (radians)
-        motion = motion * 0.3  # Reduce magnitude
-        motion[:, 0, :] = 0  # Keep hips mostly stable
+        for i in range(num_joints):
+            freq = 0.5 + (i % 5) * 0.2
+            phase = i * 0.3
+            motion[:, i, 0] = 0.05 * np.sin(2 * np.pi * freq * t + phase)
+            motion[:, i, 1] = 0.02 * np.sin(4 * np.pi * freq * t + phase)
+            motion[:, i, 2] = 0.03 * np.cos(2 * np.pi * freq * t + phase)
 
-        return motion
+        motion[:, 0, :] *= 0.3
+        motion[0, :, :] = 0
 
-    def _motion_to_fbx(self, motion, prompt: str) -> str:
-        """Convert motion array to FBX file."""
-        output_dir = os.environ.get(
+        root_transl = np.cumsum(motion[:, 0:1, :], axis=0) / 30.0
+        root_transl = root_transl - root_transl[0:1, :]
+
+        output_dir = self._get_output_dir()
+        os.makedirs(output_dir, exist_ok=True)
+
+        safe_prompt = "".join(c if c.isalnum() else "_" for c in prompt[:20])
+        timestamp = int(time.time())
+        filename = f"anim_{safe_prompt}_{timestamp}.npz"
+        npz_path = os.path.join(output_dir, filename)
+
+        np.savez_compressed(
+            npz_path,
+            rot6d=motion,
+            transl=root_transl,
+            prompt=prompt,
+            num_frames=num_frames,
+            num_joints=num_joints,
+            fps=30,
+        )
+
+        print(f"[HYMotion] Saved fallback motion to {npz_path}")
+        return npz_path
+
+    def _get_output_dir(self) -> str:
+        return os.environ.get(
             "HY_OUTPUT_DIR",
             os.path.join(tempfile.gettempdir(), "hy_output")
         )
-        os.makedirs(output_dir, exist_ok=True)
-
-        import time
-        timestamp = int(time.time())
-        safe_prompt = "".join(c if c.isalnum() else "_" for c in prompt[:20])
-        filename = f"anim_{safe_prompt}_{timestamp}.fbx"
-        fbx_path = os.path.join(output_dir, filename)
-
-        self._write_fbx_file(fbx_path, motion)
-        return fbx_path
-
-    def _write_fbx_file(self, path: str, motion: np.ndarray):
-        """Write motion data as binary FBX file."""
-        import struct
-
-        num_frames = motion.shape[0]
-        num_joints = motion.shape[1]
-
-        bone_names = [
-            "Hips", "Spine", "Spine1", "Spine2", "Neck", "Head",
-            "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
-            "RightShoulder", "RightArm", "RightForeArm", "RightHand",
-            "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase",
-            "RightUpLeg", "RightLeg", "RightFoot", "RightToeBase",
-            "LeftEye", "RightEye",
-        ][:num_joints]
-
-        with open(path, "wb") as f:
-            # FBX Binary header
-            f.write(b"Kaydara FBX Binary  \x00\x1a\x00")
-            f.write(b"\x00" * 23)
-            f.write(struct.pack("<I", 7500))
-
-            # Write Animation node
-            self._write_fbx_node_header(f, "Animation", [])
-
-            for frame_idx in range(num_frames):
-                for joint_idx, bone_name in enumerate(bone_names):
-                    euler = motion[frame_idx, joint_idx]
-                    node_name = bone_name.encode("utf-8")
-                    f.write(struct.pack("<I", len(node_name)))
-                    f.write(node_name)
-                    f.write(b"\x00")
-                    f.write(struct.pack("<I", 0))
-                    f.write(struct.pack("<I", 0))
-                    for val in euler:
-                        f.write(struct.pack("<d", float(val)))
-                        f.write(struct.pack("b", 82))
-
-    def _write_fbx_node_header(self, f, name: str, properties: list):
-        """Write FBX node header."""
-        name_bytes = name.encode("utf-8")
-        f.write(struct.pack("<I", len(name_bytes)))
-        f.write(name_bytes)
-        f.write(b"\x00")
-        f.write(struct.pack("<Q", len(properties)))
-        f.write(struct.pack("<I", 0))
 
 
-def generate_animation(prompt: str, duration_seconds: int, hy_motion_path: str, qwen_path: str) -> str:
-    """Convenience function: load model, generate, return FBX path."""
+def _has_cuda() -> bool:
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except ImportError:
+        return False
+
+
+def generate_animation(
+    prompt: str,
+    duration_seconds: int,
+    hy_motion_path: str,
+    qwen_path: str,
+) -> str:
+    """Convenience function: load model, generate, return motion file path."""
     global _inference_instance
     if _inference_instance is None:
         _inference_instance = HYMotionInference(hy_motion_path, qwen_path)
@@ -187,4 +260,4 @@ def generate_animation(prompt: str, duration_seconds: int, hy_motion_path: str, 
     return _inference_instance.generate(prompt, duration_seconds)
 
 
-_inference_instance = None
+_inference_instance: Optional[HYMotionInference] = None

@@ -8,7 +8,7 @@ Handles server communication, error translation, and response parsing.
 import requests
 import os
 
-DEFAULT_SERVER_URL = "http://localhost:5000"
+DEFAULT_SERVER_URL = "http://localhost:5002"
 DEFAULT_TIMEOUT = 600  # 10 minutes for generation
 
 class HYClientError(Exception):
@@ -56,13 +56,13 @@ class HYClient:
         except requests.exceptions.ConnectionError as e:
             raise ServerNotRunningError(
                 f"Cannot connect to HY-Motion server at {self.server_url}. "
-                "Start it with: cd server && python server.py"
+                "Start it with: cd blender_ai_animation/server && USE_HF_MODELS=0 HF_TOKEN=<token> python3 server.py --port 5002"
             ) from e
 
     def generate(self, prompt: str, duration_seconds: int = 3) -> str:
         """
         Send generation request to the HY-Motion server.
-        Returns the path to the generated FBX file.
+        Returns the path to the generated NPZ file.
         Raises appropriate errors on failure.
         """
         if not prompt or len(prompt.strip()) == 0:
@@ -71,7 +71,7 @@ class HYClient:
         if not self.is_server_ready():
             raise ServerNotRunningError(
                 f"Cannot connect to HY-Motion server at {self.server_url}. "
-                "Start it with: cd server && python server.py"
+                "Start it with: cd blender_ai_animation/server && USE_HF_MODELS=0 HF_TOKEN=<token> python3 server.py --port 5002"
             )
 
         try:
@@ -95,19 +95,19 @@ class HYClient:
                 )
 
             data = resp.json()
-            fbx_path = data.get("fbx_path")
+            npz_path = data.get("npz_path") or data.get("fbx_path")
 
-            if not fbx_path or not os.path.exists(fbx_path):
+            if not npz_path or not os.path.exists(npz_path):
                 raise GenerationError(
-                    f"Server returned invalid file path: {fbx_path}"
+                    f"Server returned invalid file path: {npz_path}"
                 )
 
-            return fbx_path
+            return npz_path
 
         except requests.exceptions.ConnectionError as e:
             raise ServerNotRunningError(
                 f"Cannot connect to HY-Motion server at {self.server_url}. "
-                "Start it with: cd server && python server.py"
+                "Start it with: cd blender_ai_animation/server && USE_HF_MODELS=0 HF_TOKEN=<token> python3 server.py --port 5002"
             ) from e
 
         except requests.exceptions.Timeout as e:
@@ -143,5 +143,10 @@ class HYClient:
             resp = requests.get(f"{self.server_url}/generation_status", timeout=5)
             resp.raise_for_status()
             return resp.json()
-        except Exception:
+        except requests.exceptions.ConnectionError:
+            return {"status": "unknown", "progress": 0}
+        except requests.exceptions.Timeout:
+            return {"status": "unknown", "progress": 0}
+        except Exception as e:
+            print(f"[HYClient] get_generation_status unexpected error: {e}")
             return {"status": "unknown", "progress": 0}

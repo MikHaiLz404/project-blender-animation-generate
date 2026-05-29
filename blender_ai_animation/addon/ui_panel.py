@@ -17,9 +17,8 @@ from .hy_client import (
     ServerError,
     GenerationError,
 )
-from .retarget import retarget_fbx_to_rig, RetargetError
 
-SERVER_URL_DEFAULT = "http://localhost:5000"
+SERVER_URL_DEFAULT = "http://localhost:5002"
 
 
 def get_server_url():
@@ -27,24 +26,25 @@ def get_server_url():
 
 
 class AnimationSlot:
-    def __init__(self, prompt: str, fbx_path: str, duration: int):
+    def __init__(self, prompt: str, npz_path: str, duration: int):
         self.prompt = prompt
-        self.fbx_path = fbx_path
+        self.npz_path = npz_path
         self.duration = duration
         self.status = "ready"
 
     def to_dict(self) -> dict:
         return {
             "prompt": self.prompt,
-            "fbx_path": self.fbx_path,
+            "npz_path": self.npz_path,
             "duration": self.duration,
             "status": self.status,
         }
 
     @staticmethod
     def from_dict(d: dict) -> "AnimationSlot":
-        slot = AnimationSlot(d["prompt"], d["fbx_path"], d["duration"])
+        slot = AnimationSlot(d["prompt"], d["npz_path"], d["duration"])
         slot.status = d.get("status", "ready")
+        slot.npz_path = d.get("npz_path", d.get("fbx_path", ""))
         return slot
 
 
@@ -59,7 +59,8 @@ def save_slots(context, slots: list):
     context.scene.ai_animation_props.saved_slots = json.dumps([s.to_dict() for s in slots])
 
 
-_slots = []
+def get_scene_armatures():
+    return [obj.name for obj in bpy.data.objects if obj.type == "ARMATURE"]
 
 
 class AIAnimationGeneratorPanel(bpy.types.Panel):
@@ -72,43 +73,56 @@ class AIAnimationGeneratorPanel(bpy.types.Panel):
     bl_category = "AI Animation"
 
     def draw(self, context):
-        global _slots
-        _slots = get_slots(context)
-
         layout = self.layout
         scene = context.scene
         props = scene.ai_animation_props
 
-        row = layout.row()
         client = HYClient(server_url=get_server_url())
-        if client.is_server_ready():
+        ready = client.is_server_ready()
+
+        row = layout.row()
+        if ready:
             row.label(text="Server: Connected", icon="CHECKMARK")
         else:
             row.label(text="Server: Not Running", icon="ERROR")
             row = layout.row()
-            row.label(text="  Start: cd server && python server.py", icon="INFO")
+            row.label(text="  Start: python3 server.py --port 5002", icon="INFO")
 
         layout.separator()
 
         box = layout.box()
         box.label(text="Prompt:", icon="WORLD")
         box.prop(props, "prompt", text="", slider=False)
-
         box.prop(props, "duration_seconds", text="Duration (seconds)")
 
         row = layout.row()
-        if not client.is_server_ready():
-            row.enabled = False
+        row.enabled = ready
         row.operator("ai_animation.generate", icon="PLAY", text="Generate")
+
+        layout.separator()
+
+        scene_armatures = get_scene_armatures()
+        box = layout.box()
+        box.label(text="Scene Armature:", icon="ARMATURE_DATA")
+        if scene_armatures:
+            box.prop(props, "scene_armature_name")
+        else:
+            box.label(text="  No armatures in scene", icon="ERROR")
 
         layout.separator()
 
         box = layout.box()
         box.label(text="Timeline:", icon="TIME")
 
-        for i, slot in enumerate(_slots):
+        slots = get_slots(context)
+        for i, slot in enumerate(slots):
             slot_row = box.row()
-            slot_row.label(text=f"{i+1}. {slot.prompt[:30]}", icon="ACTION")
+            active = i == props.active_slot_index
+            icon = "IMPORT" if active else "ACTION"
+            slot_row.label(
+                text=f"{i+1}. {slot.prompt[:30]} [{slot.status}]",
+                icon=icon
+            )
 
             apply_op = slot_row.operator(
                 "ai_animation.apply_slot",
@@ -162,15 +176,16 @@ class AIGenerateOperator(bpy.types.Operator):
         def generate_async():
             try:
                 client = HYClient(server_url=get_server_url())
-                fbx_path = client.generate(prompt, duration)
-                slot = AnimationSlot(prompt=prompt, fbx_path=fbx_path, duration=duration)
+                npz_path = client.generate(prompt, duration)
+                slot = AnimationSlot(prompt=prompt, npz_path=npz_path, duration=duration)
                 slots = get_slots(bpy.context)
                 slots.append(slot)
                 save_slots(bpy.context, slots)
+                slot_idx = len(slots) - 1
 
                 def on_complete():
                     elapsed = time.time() - props.generation_start_time
-                    props.status_message = f"Done! ({elapsed:.1f}s) Click Apply."
+                    props.status_message = f"Done! ({elapsed:.1f}s) Select armature, click Apply."
                     props.status_icon = "CHECKMARK"
                     for area in context.screen.areas:
                         if area.type == "VIEW_3D":
@@ -200,27 +215,40 @@ class AIApplySlotOperator(bpy.types.Operator):
     slot_index: bpy.props.IntProperty()
 
     def execute(self, context):
+        props = context.scene.ai_animation_props
         slots = get_slots(context)
         if self.slot_index < 0 or self.slot_index >= len(slots):
             self.report({"ERROR"}, "Invalid animation slot")
             return {"CANCELLED"}
 
         slot = slots[self.slot_index]
-        selected = context.selected_objects
 
-        if not selected:
-            self.report({"ERROR"}, "No object selected. Select Mixamo armature.")
+        armature_name = props.scene_armature_name
+        if not armature_name or armature_name not in get_scene_armatures():
+            self.report({"ERROR"}, "Select a valid armature in the Scene Armature dropdown")
             return {"CANCELLED"}
 
-        target_obj = selected[0]
+        armature_obj = bpy.data.objects.get(armature_name)
+        if not armature_obj or armature_obj.type != "ARMATURE":
+            self.report({"ERROR"}, f"'{armature_name}' is not a valid armature")
+            return {"CANCELLED"}
+
+        if not os.path.exists(slot.npz_path):
+            self.report({"ERROR"}, f"NPZ file not found: {slot.npz_path}")
+            return {"CANCELLED"}
 
         try:
-            stats = retarget_fbx_to_rig(slot.fbx_path, target_obj.name)
+            from ..utils.smpl_helpers import apply_motion_to_armature
+            result = apply_motion_to_armature(slot.npz_path, armature_obj)
             slot.status = "applied"
+            props.active_slot_index = self.slot_index
             save_slots(context, slots)
-            self.report({"INFO"}, f"Applied! {stats['bones_retargeted']} bones, {stats['frames']} frames")
-        except RetargetError as e:
-            self.report({"ERROR"}, f"Retarget failed: {str(e)}")
+            self.report(
+                {"INFO"},
+                f"Applied! {result['bones_animated']} bones, {result['frames']} frames"
+            )
+        except Exception as e:
+            self.report({"ERROR"}, f"Apply failed: {str(e)}")
 
         return {"FINISHED"}
 
@@ -272,6 +300,33 @@ class AIAnimationProperties(bpy.types.PropertyGroup):
         default="[]",
     )
     generation_start_time: bpy.props.FloatProperty(name="Generation Start Time", default=0.0)
+    active_slot_index: bpy.props.IntProperty(
+        name="Active Slot",
+        description="Currently selected animation slot",
+        default=-1,
+    )
+
+    def _get_armature_items(self, context):
+        """Populate dropdown with current scene armatures."""
+        items = [("", "— Select armature —", "Pick an armature from the scene")]
+        if context and context.scene:
+            for obj in context.scene.objects:
+                if obj.type == "ARMATURE":
+                    items.append((obj.name, obj.name, obj.name))
+        if len(items) == 1:
+            items.append(("__NONE__", "No Armature", "No armatures in scene"))
+        return items
+
+    def _on_armature_changed(self, context):
+        """Optional: mark selection changed."""
+        pass
+
+    scene_armature_name: bpy.props.EnumProperty(
+        name="Scene Armature",
+        description="Active armature in the scene to apply animation to",
+        items=_get_armature_items,
+        update=_on_armature_changed,
+    )
 
 
 classes = [

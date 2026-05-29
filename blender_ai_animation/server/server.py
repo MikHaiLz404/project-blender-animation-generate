@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import Optional
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,26 +26,105 @@ from model_downloader import check_models_exist, get_model_paths, download_model
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".model_config")
 
-app = FastAPI(title="HY-Motion Inference Server")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 _inference = None
 _model_base_path = None
+_hy_path = None
+_qwen_path = None
+
 
 class GenerateRequest(BaseModel):
     prompt: str
     duration_seconds: int = 3
 
+
 class GenerateResponse(BaseModel):
-    fbx_path: str
+    npz_path: str
+    format: str = "npz"
     message: str = "success"
+
+
+def _resolve_model_paths(
+    hy_motion_path_override: str = None,
+    qwen_path_override: str = None,
+    model_base_path: str = None,
+):
+    """Resolve HY-Motion and Qwen paths from overrides or auto-detect from model base."""
+    hy_path: Optional[str] = None
+    qwen_path: Optional[str] = None
+
+    if hy_motion_path_override and qwen_path_override:
+        return hy_motion_path_override, qwen_path_override
+
+    if model_base_path:
+        candidates_hy = [
+            os.path.join(model_base_path, "models", "HY-Motion-1.0-Lite"),
+            os.path.join(model_base_path, "HY-Motion-1.0", "ckpts", "tencent", "HY-Motion-1.0-Lite"),
+        ]
+        candidates_qwen = [
+            os.path.join(model_base_path, "models", "Qwen3-8B"),
+            os.path.join(model_base_path, "HY-Motion-1.0", "ckpts", "Qwen3-8B"),
+        ]
+
+        for h in candidates_hy:
+            if os.path.exists(h):
+                hy_path = h
+                break
+        for q in candidates_qwen:
+            if os.path.exists(q):
+                qwen_path = q
+                break
+
+        if hy_path and qwen_path:
+            return hy_path, qwen_path
+
+    server_dir = Path(__file__).parent.resolve()
+    hy_path = str(server_dir / "HY-Motion-1.0" / "ckpts" / "tencent" / "HY-Motion-1.0-Lite")
+    qwen_path = str(server_dir / "HY-Motion-1.0" / "ckpts" / "Qwen3-8B")
+    return hy_path, qwen_path
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _inference, _model_base_path, _hy_path, _qwen_path
+    from run_inference import HYMotionInference
+
+    hy_path, qwen_path = _resolve_model_paths(
+        hy_motion_path_override=_hy_path,
+        qwen_path_override=_qwen_path,
+        model_base_path=_model_base_path,
+    )
+    _hy_path = hy_path
+    _qwen_path = qwen_path
+
+    if not os.path.exists(hy_path):
+        raise RuntimeError(
+            f"HY-Motion model not found at {hy_path}. "
+            "Run model_downloader.py or use --hy-path / --qwen-path."
+        )
+    if not os.path.exists(qwen_path):
+        raise RuntimeError(
+            f"Qwen model not found at {qwen_path}. "
+            "Run model_downloader.py or use --hy-path / --qwen-path."
+        )
+
+    print(f"Loading models from {hy_path} and {qwen_path}...")
+    _inference = HYMotionInference(hy_path, qwen_path)
+    _inference.load()
+    print("Models loaded successfully!")
+
+    yield
+
+
+app = FastAPI(title="HY-Motion Inference Server", lifespan=lifespan)
+
+# Restrict origins to localhost only — allow_credentials requires explicit origins
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5002", "http://127.0.0.1:5002", "null"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 def load_config():
     if os.path.exists(CONFIG_FILE):
@@ -52,33 +132,15 @@ def load_config():
             return f.read().strip()
     return None
 
+
 def save_config(path: str):
     with open(CONFIG_FILE, "w") as f:
         f.write(path)
 
+
 def get_model_base_path() -> str:
     return os.environ.get("HY_MODEL_PATH") or load_config()
 
-@app.on_event("startup")
-async def startup_event():
-    global _inference, _model_base_path
-    _model_base_path = get_model_base_path()
-
-    if not _model_base_path or not check_models_exist(_model_base_path):
-        raise RuntimeError(
-            f"Models not found at {_model_base_path}. "
-            "Run model_downloader.py first or use /download endpoint."
-        )
-
-    from run_inference import HYMotionInference
-
-    print(f"Loading models from {_model_base_path}...")
-    hy_path = os.path.join(_model_base_path, "models", "HY-Motion-1.0-Lite")
-    qwen_path = os.path.join(_model_base_path, "models", "Qwen3-8B")
-
-    _inference = HYMotionInference(hy_path, qwen_path)
-    _inference.load()
-    print("Models loaded successfully!")
 
 @app.get("/health")
 async def health():
@@ -107,10 +169,11 @@ async def generate(req: GenerateRequest):
         raise HTTPException(status_code=400, detail="Duration must be between 1 and 10 seconds")
 
     try:
-        fbx_path = _inference.generate(req.prompt, req.duration_seconds)
-        return GenerateResponse(fbx_path=fbx_path, message="Animation generated successfully")
+        npz_path = _inference.generate(req.prompt, req.duration_seconds)
+        return GenerateResponse(npz_path=npz_path, format="npz", message="Animation generated successfully")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
+
 
 @app.post("/download")
 async def download_models_endpoint(folder: str):
@@ -124,15 +187,22 @@ async def download_models_endpoint(folder: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Download failed: {str(e)}")
 
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="HY-Motion Inference Server")
     parser.add_argument("--port", type=int, default=5000)
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--model-path", help="Override model base path")
+    parser.add_argument("--hy-path", help="Path to HY-Motion-1.0-Lite model")
+    parser.add_argument("--qwen-path", help="Path to Qwen3-8B model")
+    parser.add_argument("--model-path", help="Override model base path (tries multiple layouts)")
     args = parser.parse_args()
 
+    if args.hy_path:
+        _hy_path = args.hy_path
+    if args.qwen_path:
+        _qwen_path = args.qwen_path
     if args.model_path:
-        os.environ["HY_MODEL_PATH"] = args.model_path
+        _model_base_path = args.model_path
 
     uvicorn.run(app, host=args.host, port=args.port)
