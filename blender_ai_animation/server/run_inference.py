@@ -194,21 +194,35 @@ class HYMotionInference:
         num_frames = duration_seconds * 30
         num_joints = 22
 
+        # Generate procedural rot6d (90 frames, 22 joints, 6D rotation)
         t = np.linspace(0, 1, num_frames)
-        motion = np.zeros((num_frames, num_joints, 3), dtype=np.float32)
+        rot6d = np.zeros((num_frames, num_joints, 6), dtype=np.float32)
 
         for i in range(num_joints):
             freq = 0.5 + (i % 5) * 0.2
             phase = i * 0.3
-            motion[:, i, 0] = 0.05 * np.sin(2 * np.pi * freq * t + phase)
-            motion[:, i, 1] = 0.02 * np.sin(4 * np.pi * freq * t + phase)
-            motion[:, i, 2] = 0.03 * np.cos(2 * np.pi * freq * t + phase)
+            # Build 6D representation from procedural Euler-like motion
+            euler_x = 0.05 * np.sin(2 * np.pi * freq * t + phase)
+            euler_y = 0.02 * np.sin(4 * np.pi * freq * t + phase)
+            euler_z = 0.03 * np.cos(2 * np.pi * freq * t + phase)
 
-        motion[:, 0, :] *= 0.3
-        motion[0, :, :] = 0
+            # Convert Euler-like [x,y,z] to rot6d by taking first 3 and cross product
+            v = np.stack([euler_x, euler_y, euler_z], axis=1)  # (frames, 3)
+            v_norm = np.linalg.norm(v, axis=1, keepdims=True)   # (frames, 1)
+            v_norm = np.maximum(v_norm, 1e-8)
+            v1 = v / v_norm
+            v2 = np.cross(v1, np.array([1.0, 0.0, 0.0]))         # orthogonal to x-axis
+            v2_norm = np.linalg.norm(v2, axis=1, keepdims=True)
+            v2_norm = np.maximum(v2_norm, 1e-8)
+            v2 = v2 / v2_norm
+            v3 = np.cross(v1, v2)
+            rot6d[:, i, 0:3] = v1
+            rot6d[:, i, 3:6] = v2
 
-        root_transl = np.cumsum(motion[:, 0:1, :], axis=0) / 30.0
-        root_transl = root_transl - root_transl[0:1, :]
+        # Scale hips motion for root translation
+        root_scale = 0.3
+        root_transl = np.cumsum(rot6d[:, 0:1, 0:3], axis=0) / 30.0
+        root_transl = root_transl.squeeze(axis=1)  # (90, 3)
 
         output_dir = self._get_output_dir()
         os.makedirs(output_dir, exist_ok=True)
@@ -220,7 +234,7 @@ class HYMotionInference:
 
         np.savez_compressed(
             npz_path,
-            rot6d=motion,
+            rot6d=rot6d,
             transl=root_transl,
             prompt=prompt,
             num_frames=num_frames,
